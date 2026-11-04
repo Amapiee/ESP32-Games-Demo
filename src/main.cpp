@@ -4,14 +4,13 @@
 #include "freertos/task.h"
 
 #include "config.h"
+#include "controller.h"
 #include "display.h"
 #include "game.h"
-#include "game_types.h"
 #include "input.h"
 #include "network.h"
 
 namespace {
-// Static storage: these contexts remain valid after setup() returns.
 InputTaskContext inputContext{};
 GameTaskContext gameContext{};
 DisplayTaskContext displayContext{};
@@ -33,18 +32,20 @@ void setup() {
     if (!displayBegin()) {
         stopWithError("OLED initialization failed!");
     }
-    networkBegin();  // Placeholder; this version plays against the AI.
+    networkBegin();
 
-    const QueueHandle_t inputQueue = xQueueCreate(1, sizeof(InputData));
-    const QueueHandle_t gameQueue = xQueueCreate(1, sizeof(GameState));
-    if (inputQueue == nullptr || gameQueue == nullptr) {
+    const QueueHandle_t inputQueue =
+        xQueueCreate(1, sizeof(ControllerState));
+    const QueueHandle_t frameQueue =
+        xQueueCreate(1, sizeof(FramePacket));
+    if (inputQueue == nullptr || frameQueue == nullptr) {
         stopWithError("Queue creation failed!");
     }
 
     inputContext.inputQueue = inputQueue;
     gameContext.inputQueue = inputQueue;
-    gameContext.gameQueue = gameQueue;
-    displayContext.gameQueue = gameQueue;
+    gameContext.frameQueue = frameQueue;
+    displayContext.frameQueue = frameQueue;
     gameBegin();
 
     TaskHandle_t inputHandle = nullptr;
@@ -62,12 +63,18 @@ void setup() {
             DISPLAY_PRIORITY, &displayHandle, DISPLAY_CORE) == pdPASS;
 
     if (!created) {
-        if (inputHandle != nullptr) vTaskDelete(inputHandle);
-        if (gameHandle != nullptr) vTaskDelete(gameHandle);
-        if (displayHandle != nullptr) vTaskDelete(displayHandle);
+        if (inputHandle != nullptr) {
+            vTaskDelete(inputHandle);
+        }
+        if (gameHandle != nullptr) {
+            vTaskDelete(gameHandle);
+        }
+        if (displayHandle != nullptr) {
+            vTaskDelete(displayHandle);
+        }
         stopWithError("Task creation failed!");
     }
-    Serial.println("ESP-PONG tasks started. Mode: player vs AI.");
+    Serial.println("ESP CONSOLE tasks started.");
 }
 
 void loop() {

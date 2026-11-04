@@ -4,7 +4,7 @@
 #include "freertos/queue.h"
 
 struct InputTaskContext {
-    QueueHandle_t inputQueue;
+    QueueHandle_t inputQueue;  // ControllerState
 };
 
 void inputBegin();

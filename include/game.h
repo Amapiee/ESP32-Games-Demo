@@ -3,12 +3,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
+// Kernel / game-loop task (system shell + active IGame).
 struct GameTaskContext {
-    QueueHandle_t inputQueue;
-    QueueHandle_t gameQueue;
+    QueueHandle_t inputQueue;   // ControllerState
+    QueueHandle_t frameQueue;   // FramePacket
 };
 
-// Call once, before starting the game task.
 void gameBegin();
-// Only this task modifies the game state after startup.
 void gameTask(void *parameter);
