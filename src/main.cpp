@@ -1,19 +1,18 @@
 #include <Arduino.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "config.h"
-#include "controller.h"
-#include "display.h"
-#include "game.h"
-#include "input.h"
+#include "core/console.h"
+#include "core/input.h"
+#include "core/tasks.h"
 #include "network.h"
 
 namespace {
-InputTaskContext inputContext{};
-GameTaskContext gameContext{};
-DisplayTaskContext displayContext{};
+// Lưu tĩnh: vẫn hợp lệ sau khi setup() kết thúc.
+Console console;
+SharedContext shared{};
 
 void stopWithError(const char *message) {
     Serial.println(message);
@@ -25,56 +24,36 @@ void stopWithError(const char *message) {
 
 void setup() {
     Serial.begin(115200);
-    pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW);
 
     inputBegin();
-    if (!displayBegin()) {
-        stopWithError("OLED initialization failed!");
-    }
-    networkBegin();
+    if (!displayBegin()) stopWithError("OLED initialization failed!");
+    if (!feedbackBegin()) stopWithError("Feedback init failed!");
+    // networkBegin();   // chưa dùng; sau này thêm chế độ hai người
 
-    const QueueHandle_t inputQueue =
-        xQueueCreate(1, sizeof(ControllerState));
-    const QueueHandle_t frameQueue =
-        xQueueCreate(1, sizeof(FramePacket));
-    if (inputQueue == nullptr || frameQueue == nullptr) {
-        stopWithError("Queue creation failed!");
-    }
+    console.begin();  // nạp cài đặt từ NVS và game chơi gần nhất
 
-    inputContext.inputQueue = inputQueue;
-    gameContext.inputQueue = inputQueue;
-    gameContext.frameQueue = frameQueue;
-    displayContext.frameQueue = frameQueue;
-    gameBegin();
+    shared.console = &console;
+    shared.lock = xSemaphoreCreateMutex();   // mutex, không phải binary semaphore: có kế thừa độ ưu tiên
+    if (shared.lock == nullptr) stopWithError("Mutex creation failed!");
 
-    TaskHandle_t inputHandle = nullptr;
-    TaskHandle_t gameHandle = nullptr;
-    TaskHandle_t displayHandle = nullptr;
+    TaskHandle_t handles[4] = {nullptr, nullptr, nullptr, nullptr};
     const bool created =
-        xTaskCreatePinnedToCore(
-            inputTask, "InputTask", INPUT_STACK_BYTES, &inputContext,
-            INPUT_PRIORITY, &inputHandle, INPUT_CORE) == pdPASS &&
-        xTaskCreatePinnedToCore(
-            gameTask, "GameTask", GAME_STACK_BYTES, &gameContext,
-            GAME_PRIORITY, &gameHandle, GAME_CORE) == pdPASS &&
-        xTaskCreatePinnedToCore(
-            renderTask, "RenderTask", DISPLAY_STACK_BYTES, &displayContext,
-            DISPLAY_PRIORITY, &displayHandle, DISPLAY_CORE) == pdPASS;
+        xTaskCreatePinnedToCore(inputTask, "Input", INPUT_STACK_BYTES, nullptr,
+                                INPUT_PRIORITY, &handles[0], INPUT_CORE) == pdPASS &&
+        xTaskCreatePinnedToCore(gameTask, "Game", GAME_STACK_BYTES, &shared,
+                                GAME_PRIORITY, &handles[1], GAME_CORE) == pdPASS &&
+        xTaskCreatePinnedToCore(renderTask, "Render", DISPLAY_STACK_BYTES, &shared,
+                                DISPLAY_PRIORITY, &handles[2], DISPLAY_CORE) == pdPASS &&
+        xTaskCreatePinnedToCore(feedbackTask, "Feedback", FEEDBACK_STACK_BYTES, nullptr,
+                                FEEDBACK_PRIORITY, &handles[3], FEEDBACK_CORE) == pdPASS;
 
     if (!created) {
-        if (inputHandle != nullptr) {
-            vTaskDelete(inputHandle);
-        }
-        if (gameHandle != nullptr) {
-            vTaskDelete(gameHandle);
-        }
-        if (displayHandle != nullptr) {
-            vTaskDelete(displayHandle);
+        for (TaskHandle_t h : handles) {
+            if (h != nullptr) vTaskDelete(h);
         }
         stopWithError("Task creation failed!");
     }
-    Serial.println("ESP CONSOLE tasks started.");
+    Serial.println("ESP-8BIT console started.");
 }
 
 void loop() {

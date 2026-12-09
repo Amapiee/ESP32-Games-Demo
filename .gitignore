@@ -6,3 +6,11 @@
 .vscode/tasks.json
 .vscode/compile_commands.json
 ESP-PONG_README.md
+legacy/
+
+*.exe
+*.bin
+*.elf
+*.a
+*.hex
+*.log

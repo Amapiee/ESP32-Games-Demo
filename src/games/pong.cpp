@@ -3,189 +3,200 @@
 #include <Arduino.h>
 #include <esp_system.h>
 #include <math.h>
+#include <stdio.h>
 
-#include "controller.h"
-#include "games/pong_config.h"
+#include "pong.h"
+#include "config.h"
+#include "core/events.h"
+#include "core/gfx8.h"
 
-namespace pong_detail {
+namespace {
+// ----- Hằng số RIÊNG của Pong (ví dụ; hãy chép giá trị từ config.h cũ của bạn) -----
+constexpr int   PADDLE_W = 3;
+constexpr int   PADDLE_H = 14;
+constexpr int   PADDLE_X = 4;
+constexpr int   AI_PADDLE_X = SCREEN_W - 4 - PADDLE_W;
+constexpr int   BALL_R = 2;
+constexpr float PLAYER_MIN_Y = PADDLE_H / 2.0f;
+constexpr float PLAYER_MAX_Y = SCREEN_H - PADDLE_H / 2.0f;
+constexpr float PLAYER_SMOOTHING = 0.35f;
+constexpr float PLAYER_BUTTON_SPEED = 70.0f;   // px/s khi điều khiển bằng nút
+constexpr float AI_SPEED = 55.0f;
+constexpr float AI_DEADZONE = 2.0f;
+constexpr int   SERVE_MIN_SPEED = 55;
+constexpr int   SERVE_SPEED_VARIATIONS = 25;
+constexpr int   SERVE_MIN_ANGLE = 15;
+constexpr int   SERVE_ANGLE_VARIATIONS = 30;
+constexpr int   TOP_MARGIN = 10;               // chừa chỗ cho điểm số
 
-constexpr float kPi = 3.14159265f;
+const char *const kControlLabels[]  = {"STICK", "BUTTONS"};
+const char *const kLevelLabels[]    = {"EASY", "NORMAL", "HARD"};
+const char *const kBallLabels[]     = {"SLOW", "NORMAL", "FAST"};
+const float kAiMultiplier[]   = {0.7f, 1.0f, 1.4f};
+const float kBallMultiplier[] = {0.75f, 1.0f, 1.35f};
 
-enum class PongMatchMode : uint8_t { Ai, Pvp };
-
-struct PongState {
-    PongMatchMode matchMode = PongMatchMode::Ai;
-    float paddleY = 0;
-    float aiPaddleY = 0;
-    unsigned int playerScore = 0;
-    unsigned int aiScore = 0;
-    float ballX = 0;
-    float ballY = 0;
-    float ballVX = 0;
-    float ballVY = 0;
-    bool isPaused = false;
+// Icon 16x16: hai vợt và quả bóng
+const uint8_t ICON_PONG[32] PROGMEM = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00,
+    0x60, 0x06, 0x60, 0x06, 0x60, 0x06, 0x61, 0x86,
+    0x61, 0x86, 0x60, 0x06, 0x60, 0x06, 0x60, 0x06,
+    0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
-class PongGame final : public IGame {
-public:
-    const char *name() const override { return "PONG"; }
+float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+int clampIndex(int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); }
+}  // namespace
 
-    void init() override {
-        state_ = PongState{};
-        state_.paddleY = SCREEN_H / 2.0f;
-        state_.aiPaddleY = SCREEN_H / 2.0f;
-        state_.matchMode = twoPlayer_ ? PongMatchMode::Pvp : PongMatchMode::Ai;
-        resetBall();
-        digitalWrite(LED_PIN, LOW);
+PongGame::PongGame()
+    : settings_{
+          {"CONTROL",    0, 0, 1, 1, kControlLabels},
+          {"AI LEVEL",   1, 0, 2, 1, kLevelLabels},
+          {"BALL SPEED", 1, 0, 2, 1, kBallLabels},
+          {"WIN SCORE",  7, 3, 15, 2, nullptr},
+      } {}
+
+const uint8_t *PongGame::icon() const { return ICON_PONG; }
+
+void PongGame::enter() {
+    paddleY_ = SCREEN_H / 2.0f;
+    aiPaddleY_ = SCREEN_H / 2.0f;
+    playerScore_ = 0;
+    aiScore_ = 0;
+    phase_ = Phase::Playing;
+    serve();
+}
+
+void PongGame::serve() {
+    const float mult = kBallMultiplier[clampIndex(settings_[SET_BALL_SPEED].value, 2)];
+    const float speed = static_cast<float>(SERVE_MIN_SPEED + esp_random() % SERVE_SPEED_VARIATIONS) * mult;
+    constexpr float degToRad = 0.0174532925f;
+    const float angle = (SERVE_MIN_ANGLE + esp_random() % SERVE_ANGLE_VARIATIONS) * degToRad;
+    const float directionY = (esp_random() & 1U) ? 1.0f : -1.0f;
+
+    ballX_ = SCREEN_W / 2.0f;
+    ballY_ = SCREEN_H / 2.0f;
+    // Giữ nguyên bản gốc: luôn giao bóng về phía người chơi bên trái.
+    ballVX_ = -speed * cosf(angle);
+    ballVY_ = directionY * speed * sinf(angle);
+}
+
+void PongGame::update(const InputState &in, float dt) {
+    if (phase_ == Phase::GameOver) {
+        if (in.wasPressed(BTN_A)) enter();   // chơi lại, cài đặt giữ nguyên
+        return;
     }
+    updatePlayer(in, dt);
+    updateAI(dt);
+    updateBall(dt);
+    checkWin();
+}
 
-    void setTwoPlayer(bool enabled) { twoPlayer_ = enabled; }
-
-    void update(float dt, const ControllerState &in) override {
-        if (controllerPressed(in, ButtonId::Start)) {
-            state_.isPaused = !state_.isPaused;
-        }
-        if (state_.isPaused) {
-            return;
-        }
-
-        updatePlayer(in);
-        if (state_.matchMode == PongMatchMode::Ai) {
-            updateAI(dt);
-        } else if (in.moveY != 0) {
-            // Local PVP stub: second paddle uses digital Up/Down.
-            const float step = AI_SPEED * dt * static_cast<float>(in.moveY);
-            state_.aiPaddleY += step;
-            const float halfPaddle = PADDLE_H / 2.0f;
-            state_.aiPaddleY = fmaxf(halfPaddle,
-                fminf(SCREEN_H - halfPaddle, state_.aiPaddleY));
-        }
-        updateBall(dt);
-    }
-
-    void draw(DisplayCanvas &g) override {
-        g.clear();
-        g.fillRect(
-            PADDLE_X,
-            static_cast<int>(state_.paddleY - PADDLE_H / 2.0f),
-            PADDLE_W, PADDLE_H);
-        g.fillRect(
-            AI_PADDLE_X,
-            static_cast<int>(state_.aiPaddleY - PADDLE_H / 2.0f),
-            PADDLE_W, PADDLE_H);
-
-        g.setTextSize(1);
-        g.setCursor(34, 0);
-        g.print(static_cast<int>(state_.playerScore));
-        g.print(" : ");
-        g.print(static_cast<int>(state_.aiScore));
-
-        g.fillCircle(
-            static_cast<int>(state_.ballX),
-            static_cast<int>(state_.ballY), BALL_R);
-
-        if (state_.isPaused) {
-            g.setCursor(40, 28);
-            g.print("PAUSE");
-        }
-
-        g.setCursor(0, 56);
-        g.print(state_.matchMode == PongMatchMode::Ai ? "AI" : "PVP");
-    }
-
-private:
-    PongState state_{};
-    bool twoPlayer_ = false;
-
-    void resetBall() {
-        state_.ballX = SCREEN_W / 2.0f;
-        state_.ballY = SCREEN_H / 2.0f;
-        const float speed = static_cast<float>(
-            SERVE_MIN_SPEED + (esp_random() % SERVE_SPEED_VARIATIONS));
-        const float angleDeg = static_cast<float>(
-            SERVE_MIN_ANGLE + (esp_random() % SERVE_ANGLE_VARIATIONS));
-        const float angle = angleDeg * kPi / 180.0f;
-        state_.ballVX = -speed * cosf(angle);
-        state_.ballVY =
-            speed * sinf(angle) * ((esp_random() & 1) ? 1.0f : -1.0f);
-    }
-
-    void updatePlayer(const ControllerState &in) {
+void PongGame::updatePlayer(const InputState &in, float dt) {
+    if (settings_[SET_CONTROL].value == 0) {
+        // Joystick: vị trí tuyệt đối như bản gốc, làm mượt bằng bộ lọc bậc một
         const float targetY = PLAYER_MIN_Y +
-            (in.rawAxisY / ADC_MAX_VALUE) * (PLAYER_MAX_Y - PLAYER_MIN_Y);
-        state_.paddleY = (1.0f - PLAYER_SMOOTHING) * state_.paddleY +
-            PLAYER_SMOOTHING * targetY;
+            (in.joyY / ADC_MAX_VALUE) * (PLAYER_MAX_Y - PLAYER_MIN_Y);
+        paddleY_ = (1.0f - PLAYER_SMOOTHING) * paddleY_ + PLAYER_SMOOTHING * targetY;
+    } else {
+        // Nút: tốc độ cố định, để chơi được cả khi chưa nối joystick
+        float dir = 0.0f;
+        if (in.isHeld(BTN_UP))   dir -= 1.0f;
+        if (in.isHeld(BTN_DOWN)) dir += 1.0f;
+        paddleY_ = clampf(paddleY_ + dir * PLAYER_BUTTON_SPEED * dt, PLAYER_MIN_Y, PLAYER_MAX_Y);
+    }
+}
+
+void PongGame::updateAI(float dt) {
+    const float speed = AI_SPEED * kAiMultiplier[clampIndex(settings_[SET_AI_LEVEL].value, 2)];
+    const float target = ballVX_ > 0 ? ballY_ : SCREEN_H / 2.0f;
+    const float error = target - aiPaddleY_;
+    const float maxStep = speed * dt;
+    if (fabsf(error) > AI_DEADZONE) {
+        aiPaddleY_ += fmaxf(-maxStep, fminf(maxStep, error));
+    }
+    const float half = PADDLE_H / 2.0f;
+    aiPaddleY_ = fmaxf(half, fminf(SCREEN_H - half, aiPaddleY_));
+}
+
+void PongGame::updateBall(float dt) {
+    ballX_ += ballVX_ * dt;
+    ballY_ += ballVY_ * dt;
+
+    if (ballY_ <= BALL_R) {
+        ballY_ = BALL_R;
+        ballVY_ = fabsf(ballVY_);
+    }
+    if (ballY_ >= SCREEN_H - 1 - BALL_R) {
+        ballY_ = SCREEN_H - 1 - BALL_R;
+        ballVY_ = -fabsf(ballVY_);
     }
 
-    void updateAI(float dt) {
-        const float target =
-            state_.ballVX > 0 ? state_.ballY : SCREEN_H / 2.0f;
-        const float error = target - state_.aiPaddleY;
-        const float maxStep = AI_SPEED * dt;
-        if (fabsf(error) > AI_DEADZONE) {
-            state_.aiPaddleY += fmaxf(-maxStep, fminf(maxStep, error));
-        }
-        const float halfPaddle = PADDLE_H / 2.0f;
-        state_.aiPaddleY = fmaxf(
-            halfPaddle, fminf(SCREEN_H - halfPaddle, state_.aiPaddleY));
+    const float playerTop = paddleY_ - PADDLE_H / 2.0f;
+    const float playerBottom = paddleY_ + PADDLE_H / 2.0f;
+    if (ballVX_ < 0 &&
+        ballX_ - BALL_R <= PADDLE_X + PADDLE_W &&
+        ballX_ + BALL_R >= PADDLE_X &&
+        ballY_ + BALL_R >= playerTop &&
+        ballY_ - BALL_R <= playerBottom) {
+        ballX_ = PADDLE_X + PADDLE_W + BALL_R;
+        ballVX_ = fabsf(ballVX_);
+        emit(EVT_HIT);
     }
 
-    void updateBall(float dt) {
-        state_.ballX += state_.ballVX * dt;
-        state_.ballY += state_.ballVY * dt;
-
-        if (state_.ballY <= BALL_R) {
-            state_.ballY = BALL_R;
-            state_.ballVY = fabsf(state_.ballVY);
-        }
-        if (state_.ballY >= SCREEN_H - 1 - BALL_R) {
-            state_.ballY = SCREEN_H - 1 - BALL_R;
-            state_.ballVY = -fabsf(state_.ballVY);
-        }
-
-        const float playerTop = state_.paddleY - PADDLE_H / 2.0f;
-        const float playerBottom = state_.paddleY + PADDLE_H / 2.0f;
-        if (state_.ballVX < 0 &&
-            state_.ballX - BALL_R <= PADDLE_X + PADDLE_W &&
-            state_.ballX + BALL_R >= PADDLE_X &&
-            state_.ballY + BALL_R >= playerTop &&
-            state_.ballY - BALL_R <= playerBottom) {
-            state_.ballX = PADDLE_X + PADDLE_W + BALL_R;
-            state_.ballVX = fabsf(state_.ballVX);
-        }
-
-        const float aiTop = state_.aiPaddleY - PADDLE_H / 2.0f;
-        const float aiBottom = state_.aiPaddleY + PADDLE_H / 2.0f;
-        if (state_.ballVX > 0 &&
-            state_.ballX + BALL_R >= AI_PADDLE_X &&
-            state_.ballX - BALL_R <= AI_PADDLE_X + PADDLE_W &&
-            state_.ballY + BALL_R >= aiTop &&
-            state_.ballY - BALL_R <= aiBottom) {
-            state_.ballX = AI_PADDLE_X - BALL_R;
-            state_.ballVX = -fabsf(state_.ballVX);
-        }
-
-        if (state_.ballX > SCREEN_W + BALL_R) {
-            ++state_.playerScore;
-            resetBall();
-            Serial.println("Player scores!");
-            digitalWrite(LED_PIN, HIGH);
-        }
-        if (state_.ballX < -BALL_R) {
-            ++state_.aiScore;
-            resetBall();
-            Serial.println("AI scores!");
-            digitalWrite(LED_PIN, HIGH);
-        }
+    const float aiTop = aiPaddleY_ - PADDLE_H / 2.0f;
+    const float aiBottom = aiPaddleY_ + PADDLE_H / 2.0f;
+    if (ballVX_ > 0 &&
+        ballX_ + BALL_R >= AI_PADDLE_X &&
+        ballX_ - BALL_R <= AI_PADDLE_X + PADDLE_W &&
+        ballY_ + BALL_R >= aiTop &&
+        ballY_ - BALL_R <= aiBottom) {
+        ballX_ = AI_PADDLE_X - BALL_R;
+        ballVX_ = -fabsf(ballVX_);
+        emit(EVT_HIT);
     }
-};
 
-PongGame gPong;
+    // Ghi điểm: game chỉ phát sự kiện, việc nháy LED do feedbackTask lo.
+    if (ballX_ > SCREEN_W + BALL_R) {
+        ++playerScore_;
+        serve();
+        emit(EVT_SCORE);
+    }
+    if (ballX_ < -BALL_R) {
+        ++aiScore_;
+        serve();
+        emit(EVT_SCORE);
+    }
+}
 
-}  // namespace pong_detail
+void PongGame::checkWin() {
+    const int target = settings_[SET_WIN_SCORE].value;
+    if (playerScore_ >= target || aiScore_ >= target) {
+        phase_ = Phase::GameOver;
+        emit(EVT_WIN);
+    }
+}
 
-IGame *createPongGame() { return &pong_detail::gPong; }
+void PongGame::draw(Adafruit_GFX &g) const {
+    g.setTextSize(1);
+    g.setTextColor(COLOR_ON);
 
-void pongSetTwoPlayer(bool enabled) {
-    pong_detail::gPong.setTwoPlayer(enabled);
+    // Đường giữa nét đứt kiểu Pong cổ điển
+    for (int y = TOP_MARGIN; y < SCREEN_H; y += 6) {
+        g.drawFastVLine(SCREEN_W / 2, y, 3, COLOR_ON);
+    }
+    g.fillRect(PADDLE_X, static_cast<int>(paddleY_ - PADDLE_H / 2.0f), PADDLE_W, PADDLE_H, COLOR_ON);
+    g.fillRect(AI_PADDLE_X, static_cast<int>(aiPaddleY_ - PADDLE_H / 2.0f), PADDLE_W, PADDLE_H, COLOR_ON);
+
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d : %d", playerScore_, aiScore_);
+    printCentered(g, 0, buf);
+
+    g.fillCircle(static_cast<int>(ballX_), static_cast<int>(ballY_), BALL_R, COLOR_ON);
+
+    if (phase_ == Phase::GameOver) {
+        g.fillRect(24, 20, 80, 26, COLOR_OFF);
+        g.drawRect(24, 20, 80, 26, COLOR_ON);
+        printCentered(g, 24, playerScore_ > aiScore_ ? "YOU WIN!" : "AI WINS");
+        printCentered(g, 35, "A:AGAIN");
+    }
 }
